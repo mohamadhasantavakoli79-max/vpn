@@ -53,19 +53,32 @@ const SOURCES = [
   { url: "https://raw.githubusercontent.com/roosterkid/openproxylist/main/SOCKS5_RAW.txt", scheme: "socks5" },
   { url: "https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt", scheme: "https" },
   { url: "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/https/data.txt", scheme: "https" },
-  { url: "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks4/data.txt", scheme: "socks4" }
+  { url: "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks4/data.txt", scheme: "socks4" },
+  { url: "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt", scheme: "http" },
+  { url: "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks5/data.txt", scheme: "socks5" },
+  { url: "https://spys.me/proxy.txt", scheme: "http" },
+  { url: "https://spys.me/socks.txt", scheme: "socks5" },
+  { url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks4.txt", scheme: "socks4" },
+  { url: "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt", scheme: "http" },
+  { url: "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/socks4.txt", scheme: "socks4" },
+  { url: "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/socks5.txt", scheme: "socks5" },
+  { url: "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt", scheme: "socks5" },
+  { url: "https://raw.githubusercontent.com/B4RC0DE-TM/proxy-list/main/HTTP.txt", scheme: "http" },
+  { url: "https://raw.githubusercontent.com/B4RC0DE-TM/proxy-list/main/SOCKS4.txt", scheme: "socks4" },
+  { url: "https://raw.githubusercontent.com/B4RC0DE-TM/proxy-list/main/SOCKS5.txt", scheme: "socks5" }
 ];
 
 const PROBE_TARGET = "https://www.gstatic.com/generate_204";
 const HEALTH_TARGET = "https://chatgpt.com/cdn-cgi/trace";
 const PROBE_API = "http://ip-api.com/json";
 const PROBE_FIELDS = "status,query,countryCode";
-const PROBE_TIMEOUT = 8000;
-const VERIFY_TIMEOUT = 9000;
+const PROBE_TIMEOUT = 6000;
+const VERIFY_TIMEOUT = 6000;
+const FAST_MS = 3500;
 const HEALTH_TIMEOUT = 16000;
-const HUNT_DEADLINE = 110000;
-const MAX_CANDIDATES = 600;
-const BATCH_SIZE = 32;
+const HUNT_DEADLINE = 120000;
+const MAX_CANDIDATES = 800;
+const BATCH_SIZE = 40;
 const POOL_MAX = 12;
 const POOL_GOAL = 6;
 const POOL_TEST_MAX = 8;
@@ -167,10 +180,11 @@ function parseProxy(value) {
 function parseProxyLine(line, defaultScheme) {
   const s = String(line || "").trim();
   if (!s || s[0] === "#") return null;
-  const m = s.match(/^(?:([a-z][a-z0-9+.-]*):\/\/)?(?:([^@\s\/:]+)(?::([^@\s\/]*))?@)?(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/i);
+  const m = s.match(/^(?:([a-z][a-z0-9+.-]*):\/\/)?(?:([^@\s\/:]+)(?::([^@\s\/]*))?@)?(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})(?:\s.*)?$/i);
   if (!m) return null;
   let scheme = (m[1] || defaultScheme || "http").toLowerCase();
   if (scheme === "socks" || scheme === "socks5h") scheme = "socks5";
+  if (scheme === "https") scheme = "http";
   if (!ALLOWED_SCHEMES.includes(scheme)) return null;
   if (!validIPv4(m[4])) return null;
   const port = parseInt(m[5], 10);
@@ -594,8 +608,12 @@ async function verifyProxy(proxyUrl, timeoutMs) {
   const timer = setTimeout(() => controller.abort(), timeoutMs || VERIFY_TIMEOUT);
   const started = Date.now();
   try {
-    const res = await fetch(PROBE_TARGET, { signal: controller.signal, cache: "no-store" });
-    if (res.status === 204) return { url: p.url, ms: Date.now() - started };
+    const res = await fetch(HEALTH_TARGET, { signal: controller.signal, cache: "no-store", credentials: "omit" });
+    if (!res.ok) return null;
+    const text = await res.text();
+    const loc = (text.match(/^loc=(\S+)$/m) || [])[1] || "";
+    if (!/^ip=\S+/m.test(text) || loc === "IR") return null;
+    return { url: p.url, ms: Date.now() - started };
   } catch {
   } finally {
     clearTimeout(timer);
@@ -715,6 +733,7 @@ async function runHunt(progress, startedAt) {
     await update({ phase: "test", tested: 0, total: queue.length, working: 0, current: queue[0] });
 
     const newlyBad = [];
+    let backupHit = null;
     let idx = 0;
     while (idx < queue.length && Date.now() - startedAt < HUNT_DEADLINE) {
       if (aborted()) throw huntError("cancelled");
@@ -742,16 +761,26 @@ async function runHunt(progress, startedAt) {
         await update({ phase: "verify", current: hit.raw });
         const v = await verifyProxy(hit.raw);
         if (v) {
-          await saveBad(bad.concat(newlyBad));
-          await connectWith(state, v.url, v.ms, progress, "hunt");
-          startReplenish(await getState(), queue.slice(idx), 0, await getBad());
-          return;
+          if (v.ms <= FAST_MS) {
+            await saveBad(bad.concat(newlyBad));
+            await connectWith(state, v.url, v.ms, progress, "hunt");
+            startReplenish(await getState(), queue.slice(idx), 0, await getBad());
+            return;
+          }
+          if (!backupHit) backupHit = v;
+          continue;
         }
         const p = parseProxy(hit.raw);
         if (p) newlyBad.push({ url: p.canonical, t: Date.now() });
       }
       await setProgress(progress);
       if (idx % (BATCH_SIZE * 4) === 0) await saveBad(bad.concat(newlyBad));
+    }
+    if (backupHit) {
+      await saveBad(bad.concat(newlyBad));
+      await connectWith(state, backupHit.url, backupHit.ms, progress, "hunt");
+      startReplenish(await getState(), [], 0, await getBad());
+      return;
     }
     await saveBad(bad.concat(newlyBad));
     await finishFailed(progress, "no-working");
@@ -920,7 +949,7 @@ async function fetchViaOverridePAC(baseState, host, p, target, timeoutMs) {
 async function verifyViaCombinedPAC(baseState, raw) {
   const p = parseProxy(raw);
   if (!p) return null;
-  return fetchViaOverridePAC(baseState, "www.gstatic.com", p, PROBE_TARGET, 7000);
+  return fetchViaOverridePAC(baseState, "www.gstatic.com", p, PROBE_TARGET, 6000);
 }
 
 async function healthVia(baseState, raw, timeoutMs) {
@@ -990,7 +1019,7 @@ async function testConnection() {
   const targets = ["https://chatgpt.com/cdn-cgi/trace", "https://api.openai.com/cdn-cgi/trace", "https://www.gstatic.com/generate_204"];
   for (const target of targets) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), target.endsWith("generate_204") ? 12000 : 16000);
+    const timer = setTimeout(() => controller.abort(), target.endsWith("generate_204") ? 6000 : 8000);
     try {
       const res = await fetch(target, { signal: controller.signal, cache: "no-store" });
       if (target.endsWith("generate_204")) {

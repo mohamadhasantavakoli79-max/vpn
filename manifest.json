@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Tavakoli",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "باز کردن سرویس‌های هوش مصنوعی با پروکسی رایگان — فقط دامنه‌های AI یا همه سایت‌ها",
   "permissions": ["proxy", "storage", "webRequest", "webRequestAuthProvider", "alarms"],
   "host_permissions": ["<all_urls>"],
