@@ -25,7 +25,10 @@ const AI_DOMAINS = [
   "character.ai", "pi.ai", "meta.ai", "llama.com", "janitorai.com", "novelai.net",
   "replicate.com", "openrouter.ai", "cursor.com", "cursor.sh",
   "codeium.com", "codeiumdata.com", "windsurf.ai",
-  "v0.dev", "v0.app", "bolt.new", "bolt.host", "lovable.dev", "lovableproject.com", "gamma.app"
+  "v0.dev", "v0.app", "bolt.new", "bolt.host", "lovable.dev", "lovableproject.com", "gamma.app",
+  "challenges.cloudflare.com", "turnstile.cloudflare.com", "static.cloudflareinsights.com",
+  "apis.google.com", "auth0.com", "sentry.io", "sentry-cdn.com", "intercom.io", "intercomcdn.com",
+  "statsig.com", "statsigapi.net", "featuregates.org", "browser-intake-datadoghq.com"
 ];
 
 const DEFAULT_STATE = { enabled: false, mode: "ai", proxies: [], activeProxy: null, pool: [] };
@@ -98,6 +101,7 @@ let replenishRunning = false;
 let replenishCancel = false;
 let healthRunning = false;
 let lastReplenishAt = 0;
+let liveProbe = null;
 let localIp = "";
 let lastControl = null;
 const authMap = new Map();
@@ -207,7 +211,7 @@ function pacKeyword(p) {
   return "PROXY " + hp;
 }
 
-function buildPAC(state, probe) {
+function buildPAC(state, probe, override) {
   const parsed = [];
   const seen = new Set();
   const add = (raw) => {
@@ -220,14 +224,15 @@ function buildPAC(state, probe) {
     add(state.activeProxy);
     for (const item of (state.pool || [])) add(item.url);
   }
-  const probeLines = [];
+  const lines = ["function FindProxyForURL(url, host) {", '  host = host.toLowerCase();'];
   if (probe && probe.valid) {
     for (let i = 0; i < probe.valid.length; i++) {
-      probeLines.push('  if (url.indexOf("?pt=' + probe.nonce + "-" + i + '-") >= 0) return "' + pacKeyword(probe.valid[i].p) + '";');
+      lines.push('  if (url.indexOf("?pt=' + probe.nonce + "-" + i + '-") >= 0) return "' + pacKeyword(probe.valid[i].p) + '";');
     }
   }
-  const lines = ["function FindProxyForURL(url, host) {"];
-  for (const line of probeLines) lines.push(line);
+  if (override && override.p && override.host) {
+    lines.push('  if (host === "' + override.host.toLowerCase() + '") return "' + pacKeyword(override.p) + '";');
+  }
   const localChecks = [
     '  if (/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(host)) {',
     '    if (isInNet(host, "127.0.0.0", "255.0.0.0") || isInNet(host, "10.0.0.0", "255.0.0.0") || isInNet(host, "192.168.0.0", "255.255.0.0") || isInNet(host, "172.16.0.0", "255.240.0.0") || isInNet(host, "169.254.0.0", "255.255.0.0")) return "DIRECT";',
@@ -237,7 +242,6 @@ function buildPAC(state, probe) {
     const chain = parsed.slice(0, 8).map(pacKeyword).join("; ");
     if (state.mode === "all") {
       lines.push(
-        '  host = host.toLowerCase();',
         '  if (isPlainHostName(host) || host === "ir" || dnsDomainIs(host, ".ir")) return "DIRECT";',
         ...localChecks,
         '  return "' + chain + '";'
@@ -245,7 +249,6 @@ function buildPAC(state, probe) {
     } else {
       const checks = AI_DOMAINS.map(d => '  if (host === "' + d + '" || dnsDomainIs(host, ".' + d + '")) return "' + chain + '";').join("\n");
       lines.push(
-        '  host = host.toLowerCase();',
         '  if (isPlainHostName(host)) return "DIRECT";',
         ...localChecks,
         checks,
@@ -560,16 +563,22 @@ async function runProbeBatch(candidates, timeoutMs, baseState) {
   registerAuth(valid.map(v => v.p));
   const nonce = Math.random().toString(36).slice(2, 8);
   const useState = baseState && baseState.enabled ? baseState : null;
-  await proxySet({ mode: "pac_script", pacScript: { data: buildProbePAC(nonce, valid, useState), mandatory: true } });
-  const level = await proxyLevel();
-  await setProxyControl(level);
-  if (level === "controlled_by_other_extensions") throw huntError("other-vpn");
-  if (level === "not_controllable") throw huntError("not-controllable");
-  if (level !== "controlled_by_this_extension") throw huntError("other-vpn");
-  const results = await Promise.all(valid.map((v, i) =>
-    probeOne(nonce, i, timeoutMs).then(r => r ? { raw: v.raw, ms: r.ms, ip: r.ip, cc: r.cc } : null)
-  ));
-  return results.filter(Boolean);
+  const probeCtx = { nonce, valid };
+  liveProbe = probeCtx;
+  try {
+    await proxySet({ mode: "pac_script", pacScript: { data: buildProbePAC(nonce, valid, useState), mandatory: true } });
+    const level = await proxyLevel();
+    await setProxyControl(level);
+    if (level === "controlled_by_other_extensions") throw huntError("other-vpn");
+    if (level === "not_controllable") throw huntError("not-controllable");
+    if (level !== "controlled_by_this_extension") throw huntError("other-vpn");
+    const results = await Promise.all(valid.map((v, i) =>
+      probeOne(nonce, i, timeoutMs).then(r => r ? { raw: v.raw, ms: r.ms, ip: r.ip, cc: r.cc } : null)
+    ));
+    return results.filter(Boolean);
+  } finally {
+    if (liveProbe === probeCtx) liveProbe = null;
+  }
 }
 
 async function verifyProxy(proxyUrl, timeoutMs) {
@@ -832,7 +841,7 @@ async function replenish(state, queue, idx, badList) {
       }
       for (const hit of hits) {
         if (replenishCancel) break;
-        const cur = await getState();
+        let cur = await getState();
         if (!cur.enabled) break;
         if ((cur.pool || []).length >= POOL_GOAL) break;
         const p = parseProxy(hit.raw);
@@ -841,7 +850,18 @@ async function replenish(state, queue, idx, badList) {
         if (activeP && activeP.canonical === p.canonical) continue;
         const pool = Array.isArray(cur.pool) ? cur.pool : [];
         if (pool.some(x => { const q = parseProxy(x.url); return q && q.canonical === p.canonical; })) continue;
-        cur.pool = [{ url: p.url, ms: hit.ms, ip: hit.ip, cc: hit.cc, t: Date.now() }].concat(pool).slice(0, POOL_MAX);
+        const v = await verifyViaCombinedPAC(cur, p.url);
+        if (replenishCancel) break;
+        if (!v) {
+          bad.push({ url: p.canonical, t: Date.now() });
+          continue;
+        }
+        cur = await getState();
+        if (!cur.enabled) break;
+        const poolNow = Array.isArray(cur.pool) ? cur.pool : [];
+        if (poolNow.length >= POOL_GOAL) break;
+        if (poolNow.some(x => { const q = parseProxy(x.url); return q && q.canonical === p.canonical; })) continue;
+        cur.pool = [{ url: p.url, ms: v.ms, ip: hit.ip, cc: hit.cc, t: Date.now() }].concat(poolNow).slice(0, POOL_MAX);
         await saveState(cur);
       }
       await saveBad(bad);
@@ -873,6 +893,42 @@ async function quickHealth() {
   }
 }
 
+async function fetchViaOverridePAC(baseState, host, p, target, timeoutMs) {
+  const base = baseState && baseState.enabled ? baseState : null;
+  registerAuth([p]);
+  await proxySet({ mode: "pac_script", pacScript: { data: buildPAC(base, liveProbe, { host, p }), mandatory: true } });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const started = Date.now();
+  try {
+    const res = await fetch(target, { signal: controller.signal, cache: "no-store", credentials: "omit" });
+    if (target.endsWith("generate_204")) {
+      return res.status === 204 ? { ms: Date.now() - started } : null;
+    }
+    if (!res.ok) return null;
+    const text = await res.text();
+    const loc = (text.match(/^loc=(\S+)$/m) || [])[1] || "";
+    if (!/^ip=\S+/m.test(text) || loc === "IR") return null;
+    return { ms: Date.now() - started };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifyViaCombinedPAC(baseState, raw) {
+  const p = parseProxy(raw);
+  if (!p) return null;
+  return fetchViaOverridePAC(baseState, "www.gstatic.com", p, PROBE_TARGET, 7000);
+}
+
+async function healthVia(baseState, raw, timeoutMs) {
+  const p = parseProxy(raw);
+  if (!p) return null;
+  return fetchViaOverridePAC(baseState, "chatgpt.com", p, HEALTH_TARGET, timeoutMs || 10000);
+}
+
 async function healthTick() {
   if (huntRunning || healthRunning) return;
   healthRunning = true;
@@ -890,7 +946,7 @@ async function healthTick() {
       await applyProxy(state);
       if ((await proxyLevel()) !== "controlled_by_this_extension") return;
     }
-    const ok = await quickHealth();
+    const ok = await healthVia(state, state.activeProxy, HEALTH_TIMEOUT);
     if (ok) {
       if (!replenishRunning && Date.now() - lastReplenishAt > 5 * 60 * 1000) startReplenish(state, [], 0, await getBad());
       return;
@@ -902,20 +958,16 @@ async function healthTick() {
     const poolCandidates = (state.pool || []).filter(item => {
       const q = parseProxy(item.url);
       return q && (!activeParsed || q.canonical !== activeParsed.canonical);
-    }).slice(0, POOL_TEST_MAX);
+    }).sort((a, b) => (a.ms || 99999) - (b.ms || 99999)).slice(0, POOL_TEST_MAX);
     for (const item of poolCandidates) {
       if (huntRunning) return;
       const p = parseProxy(item.url);
       if (!p) continue;
       state = await getState();
-      state.activeProxy = p.url;
-      state.enabled = true;
-      await saveState(state);
-      await applyProxy(state);
-      const alive = await quickHealth();
+      const alive = await healthVia(state, p.url, 8000);
       if (alive) {
         await saveBad((await getBad()).concat(newlyBad));
-        await connectWith(state, p.url, item.ms || 0, { tested: 0, total: 0, startedAt: Date.now() }, "pool");
+        await connectWith(state, p.url, alive.ms, { tested: 0, total: 0, startedAt: Date.now() }, "pool");
         startReplenish(await getState(), [], 0, await getBad());
         return;
       }
