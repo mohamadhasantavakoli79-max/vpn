@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <title>Tavakoli</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="brand">
+        <div class="logo">T</div>
+        <div>
+          <h1>Tavakoli</h1>
+          <div class="status"><span id="statusDot" class="dot off"></span><span id="statusText">خاموش</span></div>
+        </div>
+      </div>
+    </header>
+
+    <button id="autoBtn" class="primary" type="button">اتصال خودکار</button>
+
+    <div id="progressBox" class="progress" style="display:none">
+      <div class="progress-text" id="progressText"></div>
+      <div class="progress-track"><div class="progress-bar" id="progressBar"></div></div>
+    </div>
+
+    <div id="warn" class="warn" style="display:none"></div>
+
+    <div id="message" class="message"></div>
+
+    <details class="advanced">
+      <summary>تنظیمات پیشرفته</summary>
+      <div class="adv-body">
+        <section class="modes">
+          <label><input type="radio" name="mode" value="ai" checked> فقط سایت‌های هوش مصنوعی</label>
+          <label><input type="radio" name="mode" value="all"> همه سایت‌ها</label>
+        </section>
+
+        <section class="proxies">
+          <div class="row">
+            <h2>پروکسی‌ها</h2>
+            <span id="proxyCount" class="badge">0</span>
+          </div>
+          <div id="proxyList" class="proxy-list"></div>
+          <div class="row actions">
+            <button id="nextProxy" type="button">پروکسی بعدی</button>
+            <button id="testBtn" type="button">تست اتصال</button>
+          </div>
+          <div class="add-row">
+            <input id="proxyInput" type="text" placeholder="مثال: 1.2.3.4:8080 یا socks5://1.2.3.4:1080" spellcheck="false">
+            <button id="addProxy" type="button">افزودن</button>
+          </div>
+          <div class="fetch-row">
+            <button id="fetchHttp" type="button">دریافت لیست HTTP</button>
+            <button id="fetchSocks" type="button">دریافت لیست SOCKS5</button>
+          </div>
+        </section>
+      </div>
+    </details>
+
+    <details class="help">
+      <summary>راهنمای سریع</summary>
+      <p>فقط دکمه «اتصال خودکار» را بزن. اول دنبال VPN داخلی می‌گردد (اگر v2ray/Clash داری روشنش کن)، بعد پروکسی‌های سالم ذخیره‌شده را تست می‌کند و اگر نبود لیست‌های رایگان را به‌صورت موازی (ده‌ها پروکسی هم‌زمان) تست واقعی می‌کند و اولین پروکسی سالم را وصل می‌کند. جستجو در پس‌زمینه ادامه پیدا می‌کند؛ حتی اگر پنجره را ببندی. بعد از اتصال، سلامتی اتصال هر دقیقه چک می‌شود و در صورت قطع شدن، خودکار پروکسی جایگزین پیدا می‌شود. در حالت «فقط سایت‌های هوش مصنوعی» ترافیک بقیه سایت‌ها از پروکسی رد نمی‌شود.</p>
+    </details>
+
+    <footer>
+      <p>هشدار: پروکسی عمومی رایگان ناپایدار و ناامن است و صاحب پروکسی می‌تواند دامنه‌های بازدیدشده را ببیند. برای حساب‌های حساس از آن استفاده نکن. اگر افزونه VPN دیگری (مثل VeePN یا Windscribe) فعال و متصل است، خاموشش کن؛ در غیر این صورت کنترل پروکسی دست آن می‌ماند و این افزونه کار نمی‌کند.</p>
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
