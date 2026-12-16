@@ -54,13 +54,19 @@ const SOURCES = [
 ];
 
 const PROBE_TARGET = "https://www.gstatic.com/generate_204";
-const PROBE_TIMEOUT = 7000;
+const HEALTH_TARGET = "https://chatgpt.com/cdn-cgi/trace";
+const PROBE_API = "http://ip-api.com/json";
+const PROBE_FIELDS = "status,query,countryCode";
+const PROBE_TIMEOUT = 8000;
 const VERIFY_TIMEOUT = 9000;
+const HEALTH_TIMEOUT = 16000;
 const HUNT_DEADLINE = 110000;
 const MAX_CANDIDATES = 600;
 const BATCH_SIZE = 32;
 const POOL_MAX = 12;
+const POOL_GOAL = 6;
 const POOL_TEST_MAX = 8;
+const REPLENISH_DEADLINE = 180000;
 const BAD_TTL = 15 * 60 * 1000;
 const BAD_MAX = 600;
 
@@ -84,31 +90,15 @@ const LOCAL_PROXY_CANDIDATES = [
   "http://127.0.0.1:3128"
 ];
 
-const PROBE_HOSTS = [
-  "www.gstatic.com", "www.google.com", "www.google.co.uk", "one.one.one.one",
-  "www.microsoft.com", "www.apple.com", "aws.amazon.com", "raw.githubusercontent.com",
-  "www.mozilla.org", "www.yahoo.com", "www.rust-lang.org", "registry.npmjs.org",
-  "cdn.jsdelivr.net", "www.debian.org", "www.ubuntu.com", "archive.org",
-  "www.example.com", "example.org", "example.net", "api.ipify.org",
-  "ifconfig.me", "icanhazip.com", "www.iana.org", "www.opera.com",
-  "www.intel.com", "www.amd.com", "www.nvidia.com", "www.spotify.com",
-  "www.linkedin.com", "www.ycombinator.com", "stackoverflow.com", "www.cnn.com",
-  "www.reuters.com", "www.forbes.com", "www.adobe.com", "www.oracle.com",
-  "www.ibm.com", "www.twitch.tv", "www.netflix.com", "www.x.com",
-  "www.ebay.com", "www.shopify.com", "www.atlassian.com", "gitlab.com",
-  "www.php.net", "www.nginx.org", "www.kernel.org", "www.gnu.org",
-  "www.mysql.com", "www.postgresql.org", "www.mongodb.com", "www.docker.com",
-  "www.terraform.io", "www.ansible.com", "www.jetbrains.com", "code.visualstudio.com",
-  "www.canva.com", "slack.com", "zoom.us", "www.office.com",
-  "www.samsung.com", "www.sony.com", "www.huawei.com", "www.alibaba.com",
-  "www.aliexpress.com", "www.rakuten.co.jp", "www.naver.com", "www.yandex.ru",
-  "www.vk.com", "www.baidu.com", "www.qq.com"
-];
-
 const ALLOWED_SCHEMES = ["http", "https", "socks4", "socks5"];
 
 let huntRunning = false;
 let huntCancel = false;
+let replenishRunning = false;
+let replenishCancel = false;
+let healthRunning = false;
+let lastReplenishAt = 0;
+let localIp = "";
 let lastControl = null;
 const authMap = new Map();
 const authAttempts = new Map();
@@ -217,7 +207,7 @@ function pacKeyword(p) {
   return "PROXY " + hp;
 }
 
-function buildPAC(state) {
+function buildPAC(state, probe) {
   const parsed = [];
   const seen = new Set();
   const add = (raw) => {
@@ -226,30 +216,51 @@ function buildPAC(state) {
     seen.add(p.canonical);
     parsed.push(p);
   };
-  add(state.activeProxy);
-  for (const item of (state.pool || [])) add(item.url);
-  if (!parsed.length) return 'function FindProxyForURL(url, host) { return "DIRECT"; }';
-  const chain = parsed.slice(0, 8).map(pacKeyword).join("; ");
-  const checks = AI_DOMAINS.map(d => '  if (host === "' + d + '" || dnsDomainIs(host, ".' + d + '")) return "' + chain + '";').join("\n");
-  return [
-    "function FindProxyForURL(url, host) {",
-    '  host = host.toLowerCase();',
-    '  if (isPlainHostName(host)) return "DIRECT";',
+  if (state) {
+    add(state.activeProxy);
+    for (const item of (state.pool || [])) add(item.url);
+  }
+  const probeLines = [];
+  if (probe && probe.valid) {
+    for (let i = 0; i < probe.valid.length; i++) {
+      probeLines.push('  if (url.indexOf("?pt=' + probe.nonce + "-" + i + '-") >= 0) return "' + pacKeyword(probe.valid[i].p) + '";');
+    }
+  }
+  const lines = ["function FindProxyForURL(url, host) {"];
+  for (const line of probeLines) lines.push(line);
+  const localChecks = [
     '  if (/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(host)) {',
     '    if (isInNet(host, "127.0.0.0", "255.0.0.0") || isInNet(host, "10.0.0.0", "255.0.0.0") || isInNet(host, "192.168.0.0", "255.255.0.0") || isInNet(host, "172.16.0.0", "255.240.0.0") || isInNet(host, "169.254.0.0", "255.255.0.0")) return "DIRECT";',
-    "  }",
-    checks,
-    '  return "DIRECT";',
-    "}"
-  ].join("\n");
+    "  }"
+  ];
+  if (parsed.length) {
+    const chain = parsed.slice(0, 8).map(pacKeyword).join("; ");
+    if (state.mode === "all") {
+      lines.push(
+        '  host = host.toLowerCase();',
+        '  if (isPlainHostName(host) || host === "ir" || dnsDomainIs(host, ".ir")) return "DIRECT";',
+        ...localChecks,
+        '  return "' + chain + '";'
+      );
+    } else {
+      const checks = AI_DOMAINS.map(d => '  if (host === "' + d + '" || dnsDomainIs(host, ".' + d + '")) return "' + chain + '";').join("\n");
+      lines.push(
+        '  host = host.toLowerCase();',
+        '  if (isPlainHostName(host)) return "DIRECT";',
+        ...localChecks,
+        checks,
+        '  return "DIRECT";'
+      );
+    }
+  } else {
+    lines.push('  return "DIRECT";');
+  }
+  lines.push("}");
+  return lines.join("\n");
 }
 
-function buildProbePAC(nonce, valid) {
-  const lines = [];
-  for (let i = 0; i < valid.length; i++) {
-    lines.push('  if (url.indexOf("/__pt/' + nonce + "-" + i + '-") >= 0) return "' + pacKeyword(valid[i].p) + '";');
-  }
-  return "function FindProxyForURL(url, host) {\n" + lines.join("\n") + '\n  return "DIRECT";\n}';
+function buildProbePAC(nonce, valid, state) {
+  return buildPAC(state || null, { nonce, valid });
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -318,20 +329,10 @@ async function applyProxy(state) {
       await setProxyControl(await proxyLevel());
       return;
     }
-    if (state.mode === "all") {
-      await proxySet({
-        mode: "fixed_servers",
-        rules: {
-          singleProxy: { scheme: active.scheme, host: active.host, port: active.port },
-          bypassList: ["localhost", "127.0.0.1", "[::1]", "<local>", "*.ir"]
-        }
-      });
-    } else {
-      await proxySet({
-        mode: "pac_script",
-        pacScript: { data: buildPAC(state), mandatory: true }
-      });
-    }
+    await proxySet({
+      mode: "pac_script",
+      pacScript: { data: buildPAC(state), mandatory: true }
+    });
     await setProxyControl(await proxyLevel());
   } catch (e) {
     console.warn("Tavakoli proxy error:", e);
@@ -509,28 +510,44 @@ function proxyFixedConfig(p) {
   };
 }
 
-async function probeOne(host, nonce, idx, timeoutMs) {
+async function detectLocalIp() {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(PROBE_API + "?fields=query", { cache: "no-store", signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data && data.query) localIp = data.query;
+  } catch {}
+}
+
+async function probeOne(nonce, idx, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const url = "http://" + host + "/__pt/" + nonce + "-" + idx + "-" + Math.random().toString(36).slice(2, 7);
+  const url = PROBE_API + "?pt=" + nonce + "-" + idx + "-" + Math.random().toString(36).slice(2, 7) + "&fields=" + PROBE_FIELDS;
+  const started = Date.now();
   try {
-    await fetch(url, {
-      method: "GET",
-      mode: "no-cors",
-      redirect: "manual",
+    const res = await fetch(url, {
+      mode: "cors",
       cache: "no-store",
       credentials: "omit",
       signal: controller.signal
     });
-    return true;
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data || data.status !== "success" || !data.query) return null;
+    if (localIp && data.query === localIp) return null;
+    if (data.countryCode === "IR") return null;
+    return { ip: data.query, cc: data.countryCode || "", ms: Date.now() - started };
   } catch {
-    return false;
+    return null;
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function runProbeBatch(candidates, timeoutMs) {
+async function runProbeBatch(candidates, timeoutMs, baseState) {
   const valid = [];
   const seen = new Set();
   for (const raw of candidates) {
@@ -542,14 +559,15 @@ async function runProbeBatch(candidates, timeoutMs) {
   if (!valid.length) return [];
   registerAuth(valid.map(v => v.p));
   const nonce = Math.random().toString(36).slice(2, 8);
-  await proxySet({ mode: "pac_script", pacScript: { data: buildProbePAC(nonce, valid), mandatory: true } });
+  const useState = baseState && baseState.enabled ? baseState : null;
+  await proxySet({ mode: "pac_script", pacScript: { data: buildProbePAC(nonce, valid, useState), mandatory: true } });
   const level = await proxyLevel();
   await setProxyControl(level);
   if (level === "controlled_by_other_extensions") throw huntError("other-vpn");
   if (level === "not_controllable") throw huntError("not-controllable");
   if (level !== "controlled_by_this_extension") throw huntError("other-vpn");
   const results = await Promise.all(valid.map((v, i) =>
-    probeOne(PROBE_HOSTS[i % PROBE_HOSTS.length], nonce, i, timeoutMs).then(ok => ok ? v.raw : null)
+    probeOne(nonce, i, timeoutMs).then(r => r ? { raw: v.raw, ms: r.ms, ip: r.ip, cc: r.cc } : null)
   ));
   return results.filter(Boolean);
 }
@@ -649,7 +667,7 @@ async function runHunt(progress, startedAt) {
       if (e && e.huntCode) throw e;
       firstHits = [];
     }
-    const firstHitCanon = new Set(firstHits.map(h => { const p = parseProxy(h); return p && p.canonical; }));
+    const firstHitCanon = new Set(firstHits.map(h => { const p = parseProxy(h.raw); return p && p.canonical; }));
     const orderedHits = [];
     for (const c of firstCandidates) {
       const p = parseProxy(c);
@@ -662,6 +680,7 @@ async function runHunt(progress, startedAt) {
       const v = await verifyProxy(item.raw);
       if (v) {
         await connectWith(state, v.url, v.ms, progress, item.local ? "local" : "pool");
+        startReplenish(await getState(), [], 0, await getBad());
         return;
       }
     }
@@ -669,6 +688,7 @@ async function runHunt(progress, startedAt) {
     if (aborted()) throw huntError("cancelled");
     await update({ phase: "fetch", tested: 0, total: 0, working: 0, current: "" });
     await proxySet({ mode: "pac_script", pacScript: { data: 'function FindProxyForURL(url, host) { return "DIRECT"; }', mandatory: true } });
+    await detectLocalIp();
     const lists = await Promise.all(SOURCES.map(s => fetchSource(s.url, s.scheme)));
     const anyList = lists.some(l => l.length > 0);
     const bad = await getBad();
@@ -703,21 +723,22 @@ async function runHunt(progress, startedAt) {
       }
       idx += batch.length;
       progress.tested = idx;
-      const hitCanon = new Set(hits.map(h => { const p = parseProxy(h); return p && p.canonical; }));
+      const hitCanon = new Set(hits.map(h => { const p = parseProxy(h.raw); return p && p.canonical; }));
       for (const c of batch) {
         const p = parseProxy(c);
         if (p && !hitCanon.has(p.canonical)) newlyBad.push({ url: p.canonical, t: Date.now() });
       }
       for (const hit of hits) {
         if (aborted()) throw huntError("cancelled");
-        await update({ phase: "verify", current: hit });
-        const v = await verifyProxy(hit);
+        await update({ phase: "verify", current: hit.raw });
+        const v = await verifyProxy(hit.raw);
         if (v) {
           await saveBad(bad.concat(newlyBad));
           await connectWith(state, v.url, v.ms, progress, "hunt");
+          startReplenish(await getState(), queue.slice(idx), 0, await getBad());
           return;
         }
-        const p = parseProxy(hit);
+        const p = parseProxy(hit.raw);
         if (p) newlyBad.push({ url: p.canonical, t: Date.now() });
       }
       await setProgress(progress);
@@ -750,12 +771,101 @@ async function autoConnect() {
   return { started: true, state: await getState(), autoProgress: progress };
 }
 
+async function stopReplenish() {
+  if (!replenishRunning) return;
+  replenishCancel = true;
+  for (let i = 0; i < 90 && replenishRunning; i++) await sleep(100);
+}
+
+function startReplenish(state, queue, idx, badList) {
+  if (replenishRunning || !state || !state.enabled) return;
+  if ((state.pool || []).length >= POOL_GOAL) return;
+  replenish(state, queue || [], idx || 0, badList).catch(e => console.warn("Tavakoli replenish error:", e));
+}
+
+async function replenish(state, queue, idx, badList) {
+  if (replenishRunning) return;
+  replenishRunning = true;
+  replenishCancel = false;
+  lastReplenishAt = Date.now();
+  let workingQueue = Array.isArray(queue) ? queue.slice() : [];
+  let bad = Array.isArray(badList) ? badList.slice() : await getBad();
+  const startedAt = Date.now();
+  let refetched = false;
+  try {
+    while (!replenishCancel && Date.now() - startedAt < REPLENISH_DEADLINE) {
+      const latest = await getState();
+      if (!latest.enabled) break;
+      if ((latest.pool || []).length >= POOL_GOAL) break;
+      if (idx >= workingQueue.length) {
+        if (refetched) break;
+        refetched = true;
+        await applyProxy(latest);
+        const lists = await Promise.all(SOURCES.map(s => fetchSource(s.url, s.scheme)));
+        const badNow = await getBad();
+        const badSet = new Set(badNow.map(b => b.url));
+        const tried = new Set();
+        for (const c of workingQueue) {
+          const p = parseProxy(c);
+          if (p) tried.add(p.canonical);
+        }
+        const more = buildQueue(lists, badSet, tried);
+        if (!more.length) break;
+        workingQueue = workingQueue.concat(more);
+        bad = badNow;
+        continue;
+      }
+      const batch = workingQueue.slice(idx, idx + BATCH_SIZE);
+      idx += batch.length;
+      let hits = [];
+      try {
+        hits = await runProbeBatch(batch, PROBE_TIMEOUT, latest);
+      } catch (e) {
+        if (e && e.huntCode) break;
+        hits = [];
+      }
+      if (replenishCancel) break;
+      const hitCanon = new Set(hits.map(h => { const p = parseProxy(h.raw); return p && p.canonical; }));
+      for (const c of batch) {
+        const p = parseProxy(c);
+        if (p && !hitCanon.has(p.canonical)) bad.push({ url: p.canonical, t: Date.now() });
+      }
+      for (const hit of hits) {
+        if (replenishCancel) break;
+        const cur = await getState();
+        if (!cur.enabled) break;
+        if ((cur.pool || []).length >= POOL_GOAL) break;
+        const p = parseProxy(hit.raw);
+        if (!p) continue;
+        const activeP = parseProxy(cur.activeProxy);
+        if (activeP && activeP.canonical === p.canonical) continue;
+        const pool = Array.isArray(cur.pool) ? cur.pool : [];
+        if (pool.some(x => { const q = parseProxy(x.url); return q && q.canonical === p.canonical; })) continue;
+        cur.pool = [{ url: p.url, ms: hit.ms, ip: hit.ip, cc: hit.cc, t: Date.now() }].concat(pool).slice(0, POOL_MAX);
+        await saveState(cur);
+      }
+      await saveBad(bad);
+      await sleep(150);
+    }
+  } finally {
+    replenishRunning = false;
+    replenishCancel = false;
+    const latest = await getState();
+    if (latest.enabled) await applyProxy(latest);
+  }
+}
+
 async function quickHealth() {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10000);
+  const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT);
   try {
-    const res = await fetch(PROBE_TARGET, { signal: controller.signal, cache: "no-store" });
-    return res.status === 204;
+    const res = await fetch(HEALTH_TARGET, { signal: controller.signal, cache: "no-store" });
+    if (!res.ok) return false;
+    const text = await res.text();
+    const loc = (text.match(/^loc=(\S+)$/m) || [])[1] || "";
+    if (!/^ip=\S+/m.test(text)) return false;
+    if (loc === "IR") return false;
+    return true;
   } catch {
     return false;
   } finally {
@@ -764,45 +874,64 @@ async function quickHealth() {
 }
 
 async function healthTick() {
-  if (huntRunning) return;
-  const state = await getState();
-  if (!state.enabled || !state.activeProxy) return;
-  const level = await proxyLevel();
-  await setProxyControl(level);
-  if (level === "controlled_by_other_extensions" || level === "not_controllable") return;
-  const cfg = await proxySettingsGet();
-  const wantMode = state.mode === "all" ? "fixed_servers" : "pac_script";
-  if (level !== "controlled_by_this_extension" || !cfg || !cfg.value || cfg.value.mode !== wantMode) {
-    await applyProxy(state);
-    if ((await proxyLevel()) !== "controlled_by_this_extension") return;
-  }
-  const ok = await quickHealth();
-  if (ok) return;
-  const activeParsed = parseProxy(state.activeProxy);
-  const newlyBad = activeParsed ? [{ url: activeParsed.canonical, t: Date.now() }] : [];
-  await saveBad((await getBad()).concat(newlyBad));
-  state.pool = (state.pool || []).filter(item => {
-    const q = parseProxy(item.url);
-    return q && (!activeParsed || q.canonical !== activeParsed.canonical);
-  });
-  for (const item of state.pool.slice(0, 4)) {
-    if (huntRunning) return;
-    const v = await verifyProxy(item.url);
-    if (v) {
-      await saveBad((await getBad()).concat(newlyBad));
-      await connectWith(state, item.url, v.ms, { tested: 0, total: 0, startedAt: Date.now() }, "pool");
+  if (huntRunning || healthRunning) return;
+  healthRunning = true;
+  try {
+    let state = await getState();
+    if (!state.enabled || !state.activeProxy) return;
+    const level = await proxyLevel();
+    await setProxyControl(level);
+    if (level === "controlled_by_other_extensions" || level === "not_controllable") return;
+    state = await getState();
+    const cfg = await proxySettingsGet();
+    if (level !== "controlled_by_this_extension" || !cfg || !cfg.value || cfg.value.mode !== "pac_script") {
+      await stopReplenish();
+      state = await getState();
+      await applyProxy(state);
+      if ((await proxyLevel()) !== "controlled_by_this_extension") return;
+    }
+    const ok = await quickHealth();
+    if (ok) {
+      if (!replenishRunning && Date.now() - lastReplenishAt > 5 * 60 * 1000) startReplenish(state, [], 0, await getBad());
       return;
     }
-    const q = parseProxy(item.url);
-    if (q) newlyBad.push({ url: q.canonical, t: Date.now() });
+    await stopReplenish();
+    state = await getState();
+    const activeParsed = parseProxy(state.activeProxy);
+    const newlyBad = activeParsed ? [{ url: activeParsed.canonical, t: Date.now() }] : [];
+    const poolCandidates = (state.pool || []).filter(item => {
+      const q = parseProxy(item.url);
+      return q && (!activeParsed || q.canonical !== activeParsed.canonical);
+    }).slice(0, POOL_TEST_MAX);
+    for (const item of poolCandidates) {
+      if (huntRunning) return;
+      const p = parseProxy(item.url);
+      if (!p) continue;
+      state = await getState();
+      state.activeProxy = p.url;
+      state.enabled = true;
+      await saveState(state);
+      await applyProxy(state);
+      const alive = await quickHealth();
+      if (alive) {
+        await saveBad((await getBad()).concat(newlyBad));
+        await connectWith(state, p.url, item.ms || 0, { tested: 0, total: 0, startedAt: Date.now() }, "pool");
+        startReplenish(await getState(), [], 0, await getBad());
+        return;
+      }
+      newlyBad.push({ url: p.canonical, t: Date.now() });
+    }
+    state = await getState();
+    state.pool = [];
+    state.enabled = false;
+    await saveState(state);
+    await saveBad((await getBad()).concat(newlyBad));
+    await proxyClear();
+    await setProxyControl(await proxyLevel());
+    await autoConnect();
+  } finally {
+    healthRunning = false;
   }
-  state.pool = [];
-  state.enabled = false;
-  await saveState(state);
-  await saveBad((await getBad()).concat(newlyBad));
-  await proxyClear();
-  await setProxyControl(await proxyLevel());
-  await autoConnect();
 }
 
 async function testConnection() {
@@ -840,12 +969,16 @@ async function handleMessage(msg) {
       return await autoConnect();
     case "set-enabled": {
       if (msg.enabled && !state.proxies.length) return { state, error: "no-proxy" };
-      if (!msg.enabled) huntCancel = true;
+      if (!msg.enabled) {
+        huntCancel = true;
+        replenishCancel = true;
+      }
       state.enabled = !!msg.enabled;
       if (state.enabled && !state.activeProxy) state.activeProxy = state.proxies[0];
       await saveState(state);
       if (!state.enabled) await chrome.storage.local.set({ lastDisconnect: Date.now() });
       await applyProxy(state);
+      if (state.enabled) startReplenish(state, [], 0, await getBad());
       return { state };
     }
     case "set-mode": {
@@ -976,7 +1109,7 @@ chrome.proxy.settings.onChange.addListener(details => {
 function ensureAlarm() {
   try {
     chrome.alarms.get("health", alarm => {
-      if (!alarm) chrome.alarms.create("health", { periodInMinutes: 1 });
+      if (!alarm || alarm.periodInMinutes !== 0.5) chrome.alarms.create("health", { periodInMinutes: 0.5 });
     });
   } catch {}
 }
